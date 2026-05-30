@@ -1,0 +1,513 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ModelTrace</title>
+
+  <!-- Office.js. Must load before our script and over HTTPS. -->
+  <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
+
+  <style>
+    /* ------------------------------------------------------------------
+       ModelTrace task pane — "precision instrument" aesthetic.
+       Warm paper ground, near-black ink, monospaced formulas, one accent
+       per trace direction. Tuned for a narrow vertical pane inside Excel.
+       Rename / restyle freely; this is your product.
+    ------------------------------------------------------------------ */
+    :root {
+      --paper: #fbfbf8;
+      --ink: #1b1b18;
+      --ink-soft: #6b6b63;
+      --rule: #e4e3db;
+      --rule-strong: #c9c8bd;
+      --accent-prec: #b45309;   /* amber — precedents (what feeds this) */
+      --accent-dep:  #0f766e;   /* teal  — dependents (what this feeds)  */
+      --leaf: #15803d;          /* green — terminal input/constant       */
+      --warn: #b91c1c;          /* red   — external / circular / error   */
+      --chip: #f1f0e8;
+      --mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+      --sans: ui-sans-serif, system-ui, "Segoe UI", -apple-system, sans-serif;
+      --accent: var(--accent-prec);
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0;
+      background: var(--paper); color: var(--ink);
+      font-family: var(--sans); font-size: 13px; line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+    }
+    body { display: flex; flex-direction: column; height: 100vh; }
+
+    header {
+      padding: 14px 14px 10px;
+      border-bottom: 1px solid var(--rule-strong);
+    }
+    .wordmark {
+      font-family: var(--mono);
+      font-size: 12px; letter-spacing: 0.18em; text-transform: uppercase;
+      color: var(--ink); font-weight: 600;
+    }
+    .wordmark .dot { color: var(--accent); }
+    .tagline { color: var(--ink-soft); font-size: 11.5px; margin-top: 2px; }
+
+    .controls { display: flex; gap: 6px; padding: 10px 14px; }
+    button.dir {
+      flex: 1; cursor: pointer; font-family: var(--sans);
+      font-size: 12px; font-weight: 600; letter-spacing: 0.01em;
+      padding: 8px 6px; border: 1px solid var(--rule-strong);
+      background: #fff; color: var(--ink); border-radius: 2px;
+      transition: border-color .12s, color .12s, background .12s;
+    }
+    button.dir:hover:not(:disabled) { border-color: var(--ink); }
+    button.dir[data-active="prec"] { border-color: var(--accent-prec); color: var(--accent-prec); }
+    button.dir[data-active="dep"]  { border-color: var(--accent-dep);  color: var(--accent-dep); }
+    button.dir:disabled { opacity: .4; cursor: not-allowed; }
+
+    .meta {
+      padding: 0 14px 8px; color: var(--ink-soft);
+      font-size: 11.5px; min-height: 18px;
+    }
+    .meta b { color: var(--ink); font-family: var(--mono); font-weight: 600; }
+
+    .banner {
+      margin: 0 14px 10px; padding: 9px 11px; border-radius: 2px;
+      background: #fdf2e9; border: 1px solid #f3c89a; color: #8a4b08;
+      font-size: 11.5px; display: none;
+    }
+    .banner.show { display: block; }
+
+    #tree {
+      flex: 1; overflow: auto; padding: 4px 6px 24px;
+      border-top: 1px solid var(--rule);
+    }
+    .empty {
+      color: var(--ink-soft); font-size: 12px; text-align: center;
+      padding: 38px 22px; line-height: 1.6;
+    }
+
+    /* --- tree nodes --- */
+    .node { user-select: none; }
+    .row {
+      display: flex; align-items: baseline; gap: 6px;
+      padding: 3px 6px; border-radius: 2px; position: relative;
+    }
+    .row:hover { background: #f3f2ea; }
+    .twist {
+      flex: 0 0 14px; width: 14px; text-align: center; cursor: pointer;
+      color: var(--ink-soft); font-size: 10px; line-height: 1.4;
+    }
+    .twist.leaf { cursor: default; color: var(--leaf); }
+    .twist.none { cursor: default; color: var(--rule-strong); }
+    .addr {
+      font-family: var(--mono); font-size: 12px; font-weight: 600;
+      color: var(--ink); cursor: pointer; white-space: nowrap;
+      border-bottom: 1px dotted transparent;
+    }
+    .addr:hover { border-bottom-color: var(--accent); color: var(--accent); }
+    .val {
+      font-family: var(--mono); font-size: 11px; color: var(--ink-soft);
+      background: var(--chip); padding: 0 5px; border-radius: 2px;
+      white-space: nowrap; max-width: 96px; overflow: hidden; text-overflow: ellipsis;
+    }
+    .formula {
+      font-family: var(--mono); font-size: 11px; color: var(--ink-soft);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1;
+    }
+    .tag {
+      font-family: var(--mono); font-size: 9.5px; letter-spacing: .04em;
+      text-transform: uppercase; padding: 1px 5px; border-radius: 2px;
+      white-space: nowrap;
+    }
+    .tag.input { color: var(--leaf); border: 1px solid #bfe3c8; }
+    .tag.ext   { color: var(--warn); border: 1px solid #f0c0c0; }
+    .tag.circ  { color: var(--warn); border: 1px solid #f0c0c0; }
+    .tag.big   { color: var(--ink-soft); border: 1px solid var(--rule-strong); }
+    .children {
+      margin-left: 13px; border-left: 1px solid var(--rule);
+      padding-left: 2px; display: none;
+    }
+    .children.open { display: block; }
+    .spinner { font-size: 11px; color: var(--ink-soft); padding: 2px 6px; }
+
+    footer {
+      padding: 7px 14px; border-top: 1px solid var(--rule);
+      color: var(--ink-soft); font-size: 10.5px; display: flex; justify-content: space-between;
+    }
+    footer .ver { font-family: var(--mono); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wordmark">Model<span class="dot">·</span>Trace</div>
+    <div class="tagline">Follow any number to its source — and to everything it touches.</div>
+  </header>
+
+  <div id="apiBanner" class="banner">
+    This Excel version doesn’t support formula-trace APIs (needs ExcelApi 1.14+).
+    Update Microsoft 365, or use Excel on the web.
+  </div>
+
+  <div class="controls">
+    <button id="btnPrec" class="dir" data-active="prec">↑ Trace precedents</button>
+    <button id="btnDep"  class="dir">↓ Trace dependents</button>
+  </div>
+
+  <div id="meta" class="meta"></div>
+
+  <div id="tree">
+    <div class="empty">
+      Select a cell in your model, then choose a direction above.<br>
+      <b>Precedents</b> = cells this formula reads from.<br>
+      <b>Dependents</b> = cells that read from this one.<br><br>
+      Click any address to jump to it. Expand a node to go one level deeper.
+    </div>
+  </div>
+
+  <footer>
+    <span>Non-destructive · navigates by selection</span>
+    <span class="ver">v0.1.0</span>
+  </footer>
+
+  <script>
+  /* ====================================================================
+     ModelTrace — original implementation.
+     Lazy-expanding precedent/dependent tree over the Excel JS API.
+     Every expandable node is a single cell; ranges returned by the API
+     are enumerated into cells (capped) so traversal stays uniform.
+  ==================================================================== */
+  (function () {
+    "use strict";
+
+    // ---- tuning ----
+    const MAX_CELLS_PER_AREA = 200; // cap when expanding a returned range
+    const MAX_CHILDREN       = 600; // hard guard per node
+    const VAL_MAXLEN         = 40;
+
+    let direction = "precedents";   // "precedents" | "dependents"
+    let traceSeq  = 0;              // invalidates stale async work on re-trace
+    let supported = false;
+
+    const $ = (id) => document.getElementById(id);
+    const treeEl = $("tree");
+
+    Office.onReady((info) => {
+      if (!info || info.host !== Office.HostType.Excel) {
+        treeEl.innerHTML = '<div class="empty">Open this add-in inside Excel.</div>';
+        return;
+      }
+      supported = Office.context.requirements.isSetSupported("ExcelApi", "1.14");
+      if (!supported) {
+        $("apiBanner").classList.add("show");
+        $("btnPrec").disabled = true;
+        $("btnDep").disabled = true;
+      }
+      $("btnPrec").onclick = () => setDirectionAndTrace("precedents");
+      $("btnDep").onclick  = () => setDirectionAndTrace("dependents");
+    });
+
+    function setDirectionAndTrace(dir) {
+      direction = dir;
+      const prec = dir === "precedents";
+      if (prec) {
+        $("btnPrec").setAttribute("data-active", "prec");
+        $("btnDep").removeAttribute("data-active");
+      } else {
+        $("btnDep").setAttribute("data-active", "dep");
+        $("btnPrec").removeAttribute("data-active");
+      }
+      document.documentElement.style.setProperty(
+        "--accent", prec ? "var(--accent-prec)" : "var(--accent-dep)"
+      );
+      traceActiveCell();
+    }
+
+    // ---------- address helpers (pure string math, no API calls) ----------
+    function splitAddress(full) {
+      // "'Income Statement'!A1" | "Sheet1!A1:C3" | "A1"
+      const clean = full.replace(/\$/g, "");
+      const m = clean.match(/^(?:'((?:[^']|'')+)'|([^!]+))!(.+)$/);
+      if (m) {
+        const sheet = (m[1] !== undefined) ? m[1].replace(/''/g, "'") : m[2];
+        return { sheet, local: m[3] };
+      }
+      return { sheet: null, local: clean };
+    }
+    function colToNum(c) {
+      let n = 0;
+      for (let i = 0; i < c.length; i++) n = n * 26 + (c.charCodeAt(i) - 64);
+      return n;
+    }
+    function numToCol(n) {
+      let s = "";
+      while (n > 0) { const r = (n - 1) % 26; s = String.fromCharCode(65 + r) + s; n = (n - r - 1) / 26; }
+      return s;
+    }
+    function qualify(sheet, local) {
+      if (!sheet) return local;
+      const q = /[^A-Za-z0-9_]/.test(sheet) ? "'" + sheet.replace(/'/g, "''") + "'" : sheet;
+      return q + "!" + local;
+    }
+    // Expand one area address ("Sheet!A1:C3") into single-cell addresses (capped).
+    function areaToCells(areaAddr) {
+      const { sheet, local } = splitAddress(areaAddr);
+      if (!local.includes(":")) return { cells: [areaAddr], truncated: false };
+      const [a, b] = local.split(":");
+      const ma = a.match(/^([A-Z]+)(\d+)$/i), mb = b.match(/^([A-Z]+)(\d+)$/i);
+      if (!ma || !mb) return { cells: [areaAddr], truncated: false };
+      let c1 = colToNum(ma[1].toUpperCase()), r1 = +ma[2];
+      let c2 = colToNum(mb[1].toUpperCase()), r2 = +mb[2];
+      if (c1 > c2) [c1, c2] = [c2, c1];
+      if (r1 > r2) [r1, r2] = [r2, r1];
+      const cells = [];
+      let truncated = false;
+      for (let r = r1; r <= r2; r++) {
+        for (let c = c1; c <= c2; c++) {
+          if (cells.length >= MAX_CELLS_PER_AREA) { truncated = true; break; }
+          cells.push(qualify(sheet, numToCol(c) + r));
+        }
+        if (truncated) break;
+      }
+      return { cells, truncated };
+    }
+
+    // ---------- Excel API calls ----------
+    // Direct precedents/dependents of one cell. Returns area-address strings,
+    // or {leaf:true} when the cell has none (ItemNotFound = terminal input).
+    async function getDirectRelated(fullAddr) {
+      return Excel.run(async (context) => {
+        const { sheet, local } = splitAddress(fullAddr);
+        const ws = sheet
+          ? context.workbook.worksheets.getItem(sheet)
+          : context.workbook.worksheets.getActiveWorksheet();
+        const rng = ws.getRange(local);
+        const related = (direction === "precedents")
+          ? rng.getDirectPrecedents()
+          : rng.getDirectDependents();
+        related.areas.load("address");
+        try {
+          await context.sync();
+        } catch (e) {
+          if (e && e.code === "ItemNotFound") return { leaf: true, areas: [] };
+          throw e;
+        }
+        const areas = [];
+        related.areas.items.forEach((a) => {
+          a.address.split(",").forEach((s) => { if (s.trim()) areas.push(s.trim()); });
+        });
+        return { leaf: areas.length === 0, areas };
+      });
+    }
+
+    // Batch-load formula + value for a set of single-cell addresses.
+    async function loadCellInfos(addrs) {
+      if (!addrs.length) return {};
+      return Excel.run(async (context) => {
+        const handles = addrs.map((full) => {
+          const { sheet, local } = splitAddress(full);
+          const ws = sheet
+            ? context.workbook.worksheets.getItem(sheet)
+            : context.workbook.worksheets.getActiveWorksheet();
+          const r = ws.getRange(local);
+          r.load(["formulas", "values", "valueTypes", "address"]);
+          return { full, r };
+        });
+        await context.sync();
+        const out = {};
+        handles.forEach(({ full, r }) => {
+          const formula = (r.formulas && r.formulas[0]) ? String(r.formulas[0][0]) : "";
+          const value   = (r.values   && r.values[0])   ? r.values[0][0] : "";
+          const vtype   = (r.valueTypes && r.valueTypes[0]) ? r.valueTypes[0][0] : "";
+          out[full] = {
+            address: r.address || full,
+            formula,
+            value,
+            isFormula: typeof formula === "string" && formula.charAt(0) === "=",
+            isError: vtype === "Error",
+            hasExternal: /\[[^\]]+\]/.test(formula),
+          };
+        });
+        return out;
+      });
+    }
+
+    async function getActiveCell() {
+      return Excel.run(async (context) => {
+        const cell = context.workbook.getActiveCell();
+        cell.load(["address", "formulas", "values", "valueTypes"]);
+        await context.sync();
+        const formula = String(cell.formulas[0][0]);
+        return {
+          address: cell.address,
+          formula,
+          value: cell.values[0][0],
+          isFormula: formula.charAt(0) === "=",
+          isError: cell.valueTypes[0][0] === "Error",
+          hasExternal: /\[[^\]]+\]/.test(formula),
+        };
+      });
+    }
+
+    async function navigateTo(fullAddr) {
+      try {
+        await Excel.run(async (context) => {
+          const { sheet, local } = splitAddress(fullAddr);
+          const ws = sheet
+            ? context.workbook.worksheets.getItem(sheet)
+            : context.workbook.worksheets.getActiveWorksheet();
+          ws.activate();
+          ws.getRange(local).select();
+          await context.sync();
+        });
+      } catch (e) { /* sheet/cell may not be reachable; ignore */ }
+    }
+
+    // ---------- rendering ----------
+    function fmtVal(v) {
+      if (v === null || v === undefined || v === "") return "—";
+      let s = (typeof v === "number") ? String(Math.round(v * 1e6) / 1e6) : String(v);
+      if (s.length > VAL_MAXLEN) s = s.slice(0, VAL_MAXLEN - 1) + "…";
+      return s;
+    }
+
+    function makeNode(info, ancestors, seq) {
+      const node = document.createElement("div");
+      node.className = "node";
+
+      const row = document.createElement("div");
+      row.className = "row";
+
+      const twist = document.createElement("span");
+      twist.className = "twist";
+      twist.textContent = "▸";
+
+      const addr = document.createElement("span");
+      addr.className = "addr";
+      addr.textContent = info.address;
+      addr.title = "Jump to " + info.address;
+      addr.onclick = () => navigateTo(info.address);
+
+      row.appendChild(twist);
+      row.appendChild(addr);
+
+      if (info.isFormula) {
+        const f = document.createElement("span");
+        f.className = "formula";
+        f.textContent = info.formula;
+        f.title = info.formula;
+        row.appendChild(f);
+      } else {
+        const v = document.createElement("span");
+        v.className = "val";
+        v.textContent = fmtVal(info.value);
+        row.appendChild(v);
+      }
+
+      if (info.hasExternal) row.appendChild(tag("ext", "ext-link"));
+
+      node.appendChild(row);
+
+      const kids = document.createElement("div");
+      kids.className = "children";
+      node.appendChild(kids);
+
+      const isCircular = ancestors.has(info.address);
+      if (isCircular) {
+        twist.className = "twist none";
+        twist.textContent = "↺";
+        row.appendChild(tag("circ", "circular"));
+        return node;
+      }
+
+      let loaded = false, loading = false, open = false;
+      twist.onclick = async () => {
+        if (loading) return;
+        if (loaded) { open = !open; kids.classList.toggle("open", open); twist.textContent = open ? "▾" : "▸"; return; }
+        loading = true;
+        twist.textContent = "·";
+        kids.innerHTML = '<div class="spinner">expanding…</div>';
+        kids.classList.add("open");
+        try {
+          const related = await getDirectRelated(info.address);
+          if (seq !== traceSeq) return;           // a newer trace started
+          kids.innerHTML = "";
+          if (related.leaf) {
+            twist.className = (direction === "precedents") ? "twist leaf" : "twist none";
+            twist.textContent = (direction === "precedents") ? "●" : "▸";
+            row.appendChild(tag("input", direction === "precedents" ? "input" : "no dependents"));
+            loaded = true; open = true; return;
+          }
+          // area addresses -> cells (capped)
+          let cellAddrs = [];
+          let anyTrunc = false;
+          for (const area of related.areas) {
+            const { cells, truncated } = areaToCells(area);
+            anyTrunc = anyTrunc || truncated;
+            cellAddrs.push(...cells);
+            if (cellAddrs.length >= MAX_CHILDREN) { anyTrunc = true; break; }
+          }
+          cellAddrs = cellAddrs.slice(0, MAX_CHILDREN);
+          const infos = await loadCellInfos(cellAddrs);
+          if (seq !== traceSeq) return;
+          const childAnc = new Set(ancestors); childAnc.add(info.address);
+          cellAddrs.forEach((a) => {
+            const ci = infos[a] || { address: a, formula: "", value: "", isFormula: false };
+            kids.appendChild(makeNode(ci, childAnc, seq));
+          });
+          if (anyTrunc) {
+            const more = document.createElement("div");
+            more.className = "spinner";
+            more.textContent = "… large range truncated to " + MAX_CHILDREN + " cells";
+            kids.appendChild(more);
+          }
+          twist.className = "twist"; twist.textContent = "▾";
+          loaded = true; open = true;
+        } catch (e) {
+          kids.innerHTML = '<div class="spinner" style="color:var(--warn)">trace failed: ' + (e.code || e.message || e) + '</div>';
+          twist.textContent = "▸";
+        } finally {
+          loading = false;
+        }
+      };
+
+      return node;
+    }
+
+    function tag(cls, label) {
+      const t = document.createElement("span");
+      t.className = "tag " + cls;
+      t.textContent = label;
+      return t;
+    }
+
+    // ---------- entry point ----------
+    async function traceActiveCell() {
+      if (!supported) return;
+      const seq = ++traceSeq;
+      treeEl.innerHTML = '<div class="spinner">reading active cell…</div>';
+      $("meta").innerHTML = "";
+      try {
+        const root = await getActiveCell();
+        if (seq !== traceSeq) return;
+        $("meta").innerHTML =
+          (direction === "precedents" ? "Precedents of " : "Dependents of ") +
+          "<b>" + root.address + "</b>" +
+          (root.isFormula ? " &nbsp;<span style='font-family:var(--mono)'>" + escapeHtml(root.formula) + "</span>" : "");
+        treeEl.innerHTML = "";
+        const rootNode = makeNode(root, new Set(), seq);
+        treeEl.appendChild(rootNode);
+        // auto-open the root one level
+        rootNode.querySelector(".twist").click();
+      } catch (e) {
+        treeEl.innerHTML = '<div class="empty" style="color:var(--warn)">Couldn’t read the active cell.<br>' +
+          (e.code || e.message || e) + '</div>';
+      }
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+    }
+  })();
+  </script>
+</body>
+</html>
